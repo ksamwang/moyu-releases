@@ -1,0 +1,98 @@
+# When a release is published, its files go to our own storage as well, for
+# where GitHub is slow or out of reach (docs/27-updates.md in the source
+# repository). This file lives there, in desktop/releases-repo, and is copied
+# here by hand.
+#
+# Any storage that speaks S3. Settings of this repository, under Actions:
+#   secrets    STORE_KEY_ID, STORE_SECRET (may write to that bucket, nothing else)
+#   variables  STORE_ENDPOINT  https://<account>.r2.cloudflarestorage.com
+#              STORE_BUCKET    moyu
+#              STORE_URL       https://dl.heymoyu.com, where people get it
+#              STORE_REGION    left out: auto
+name: copy
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Copy this version again (v1.0.0); empty: only try the storage"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: copy
+
+jobs:
+  copy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      URL: ${{ vars.STORE_URL }}
+      BUCKET: ${{ vars.STORE_BUCKET }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ENDPOINT: ${{ vars.STORE_ENDPOINT }}
+    steps:
+      - name: Can it be written, and read from outside
+        run: |
+          f="check-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.txt"
+          echo "$f" | aws s3 cp - "s3://$BUCKET/$f" --endpoint-url "$ENDPOINT" --content-type text/plain
+          got=$(curl -fsS --retry 5 --retry-all-errors "$URL/$f" || true)
+          aws s3 rm "s3://$BUCKET/$f" --endpoint-url "$ENDPOINT"
+          [ "$got" = "$f" ] || { echo "::error::written, but $URL does not give it"; exit 1; }
+        env: &store
+          AWS_ACCESS_KEY_ID: ${{ secrets.STORE_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.STORE_SECRET }}
+          AWS_DEFAULT_REGION: ${{ vars.STORE_REGION || 'auto' }}
+          # Not every storage knows the newer checksums.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+
+      - name: The files, and whether they are the sealed ones
+        if: env.TAG != ''
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is no version"; exit 1; }
+          [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ] || { echo "::error::$TAG is not published"; exit 1; }
+          gh release download "$TAG" --dir files
+          cat > check.mjs <<'JS'
+          import crypto from "node:crypto";
+          import fs from "node:fs";
+          const KEY = `-----BEGIN PUBLIC KEY-----
+          MCowBQYDK2VwAyEAgjOQNG7oKgNtyDv5dXb9FAFSSEeMegudnuQfcFm/HTk=
+          -----END PUBLIC KEY-----`;
+          const version = process.env.TAG.slice(1), out = { version, base: `download/${process.env.TAG}/` };
+          for (const [list, end, kind] of [["latest.yml", ".exe", "win"], ["latest-mac.yml", ".dmg", "mac"]]) {
+            const raw = fs.readFileSync(`files/${list}`, "utf8"), seal = /\n# sealed: (\S+)\n$/.exec(raw);
+            const text = seal && raw.slice(0, seal.index + 1);
+            if (!text || !crypto.verify(null, Buffer.from(text), KEY, Buffer.from(seal[1], "base64"))) throw new Error(`${list}: the seal does not fit`);
+            if (/^version: (.+)$/m.exec(text)[1] !== version) throw new Error(`${list} is of another version`);
+            for (const [, name, sha] of text.matchAll(/^ {2}- url: ([\w.-]+)\n {4}sha512: (.+)$/gm)) {
+              if (crypto.createHash("sha512").update(fs.readFileSync(`files/${name}`)).digest("base64") !== sha) throw new Error(`${name} is not the sealed file`);
+              if (name.endsWith(end)) out[kind] = { name, size: fs.statSync(`files/${name}`).size };
+            }
+            if (!out[kind]) throw new Error(`${list} has no ${end}`);
+          }
+          fs.writeFileSync("latest.json", JSON.stringify(out));
+          console.log(out);
+          JS
+          node check.mjs
+
+      # What people are pointed to comes last: until then they get the version before.
+      - name: To the storage
+        if: env.TAG != ''
+        run: |
+          put() { aws s3 cp "$@" --endpoint-url "$ENDPOINT" --no-progress; }
+          put files "s3://$BUCKET/download/$TAG" --recursive --exclude "latest*.yml" --cache-control "public, max-age=31536000, immutable"
+          put files "s3://$BUCKET/download/$TAG" --recursive --exclude "*" --include "latest*.yml" --cache-control "no-cache" --content-type "text/plain; charset=utf-8"
+          for f in $(node -p "const l = require('./latest.json'); [l.win, l.mac].map((x) => x.name + ':' + x.size).join(' ')"); do
+            got=$(curl -fsSI "$URL/download/$TAG/${f%:*}" | tr -d '\r' | awk 'tolower($1) == "content-length:" { print $2 }')
+            [ "$got" = "${f#*:}" ] || { echo "::error::$URL does not give ${f%:*} whole (${got:-nothing})"; exit 1; }
+          done
+          if [ "$(gh release view --json tagName --jq .tagName)" != "$TAG" ]; then echo "$TAG is not the newest: latest stays"; exit 0; fi
+          put files "s3://$BUCKET/latest/download" --recursive --exclude "*" --include "latest*.yml" --cache-control "no-cache" --content-type "text/plain; charset=utf-8"
+          put latest.json "s3://$BUCKET/latest.json" --cache-control "no-cache" --content-type "application/json"
+        env: *store
